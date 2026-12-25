@@ -1,0 +1,36 @@
+# Local-cluster TLS: a self-signed root CA managed by cert-manager.
+#   1. selfsigned-issuer  -> bootstraps the CA certificate
+#   2. wisecow-ca         -> the CA cert (stored in cert-manager namespace)
+#   3. wisecow-ca-issuer  -> signs the certificate used by the wisecow Ingress
+# For a public domain, replace wisecow-ca-issuer with a Let's Encrypt ACME ClusterIssuer.
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: selfsigned-issuer
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: wisecow-ca
+  namespace: cert-manager
+spec:
+  isCA: true
+  commonName: wisecow-local-ca
+  secretName: wisecow-ca-secret
+  duration: 8760h # 1 year
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    name: selfsigned-issuer
+    kind: ClusterIssuer
+---
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: wisecow-ca-issuer
+spec:
+  ca:
+    secretName: wisecow-ca-secret

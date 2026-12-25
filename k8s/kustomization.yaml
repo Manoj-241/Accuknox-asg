@@ -1,0 +1,9 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml
+  - deployment.yaml
+  - service.yaml
+  - ingress.yaml
+# cluster-issuer.yaml is applied once by scripts/setup-cluster.sh
+# (it needs cert-manager CRDs to exist first).
