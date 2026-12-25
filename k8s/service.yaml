@@ -4,11 +4,10 @@ metadata:
   name: wisecow
   namespace: wisecow
   labels:
-    app: wisecow
+    app.kubernetes.io/name: wisecow
 spec:
-  type: ClusterIP
   selector:
-    app: wisecow
+    app.kubernetes.io/name: wisecow
   ports:
     - name: http
       port: 80

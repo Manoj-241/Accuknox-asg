@@ -1,38 +1,51 @@
 #!/usr/bin/env bash
-# One-time setup of the local kind cluster: cluster + NGINX Ingress + cert-manager + CA issuer.
-# Run from the repo root (Git Bash on Windows works):  ./scripts/setup-cluster.sh
+# One-time bootstrap of the local environment:
+#   kind cluster -> NGINX Ingress controller -> cert-manager -> CA ClusterIssuer -> wisecow
+# Safe to re-run. Requires: docker (running), kind, kubectl.
 set -euo pipefail
 
 INGRESS_NGINX_VERSION="controller-v1.15.1"
 CERT_MANAGER_VERSION="v1.22.0"
+CLUSTER_NAME="wisecow"
 
-echo ">> Creating kind cluster 'wisecow' (skipped if it exists)"
-if ! kind get clusters | grep -qx wisecow; then
+cd "$(dirname "$0")/.."
+
+echo ">> kind cluster '${CLUSTER_NAME}'"
+if ! grep -qx "${CLUSTER_NAME}" <<< "$(kind get clusters)"; then
   kind create cluster --config kind/kind-config.yaml
 fi
-kubectl config use-context kind-wisecow
+kubectl config use-context "kind-${CLUSTER_NAME}"
 
-echo ">> Installing NGINX Ingress controller (${INGRESS_NGINX_VERSION})"
+echo ">> NGINX Ingress controller ${INGRESS_NGINX_VERSION}"
 kubectl apply -f "https://raw.githubusercontent.com/kubernetes/ingress-nginx/${INGRESS_NGINX_VERSION}/deploy/static/provider/kind/deploy.yaml"
-kubectl wait -n ingress-nginx --for=condition=ready pod \
-  --selector=app.kubernetes.io/component=controller --timeout=180s
+kubectl -n ingress-nginx wait pod --for=condition=Ready \
+  --selector=app.kubernetes.io/component=controller --timeout=300s
 
-echo ">> Installing cert-manager (${CERT_MANAGER_VERSION})"
+echo ">> cert-manager ${CERT_MANAGER_VERSION}"
 kubectl apply -f "https://github.com/cert-manager/cert-manager/releases/download/${CERT_MANAGER_VERSION}/cert-manager.yaml"
-kubectl wait -n cert-manager --for=condition=Available deployment --all --timeout=180s
+kubectl -n cert-manager wait deployment --all --for=condition=Available --timeout=300s
 
-echo ">> Creating self-signed CA ClusterIssuer"
-# the cert-manager webhook can take a few seconds to accept requests after becoming Available
-for i in {1..10}; do
-  kubectl apply -f k8s/cluster-issuer.yaml && break
-  echo "   webhook not ready yet, retrying ($i)..."; sleep 6
+echo ">> CA ClusterIssuer"
+# The cert-manager webhook can reject requests for a few seconds after its pod reports Available.
+for attempt in {1..10}; do
+  if kubectl apply -f k8s/cluster-issuer.yaml; then break; fi
+  if (( attempt == 10 )); then echo "cert-manager webhook never became ready" >&2; exit 1; fi
+  echo "   webhook not ready, retrying in 6s (${attempt}/10)"
+  sleep 6
 done
-kubectl wait -n cert-manager --for=condition=Ready certificate/wisecow-ca --timeout=60s
+kubectl -n cert-manager wait certificate/wisecow-ca --for=condition=Ready --timeout=120s
 
-echo ">> Deploying wisecow"
+echo ">> wisecow"
 kubectl apply -k k8s/
+kubectl -n wisecow rollout status deployment/wisecow --timeout=300s
+kubectl -n wisecow wait certificate/wisecow-tls --for=condition=Ready --timeout=120s
 
-echo
-echo "Done. Add this line to your hosts file (C:\\Windows\\System32\\drivers\\etc\\hosts):"
-echo "    127.0.0.1 wisecow.local"
-echo "Then open https://wisecow.local"
+cat <<'EOF'
+
+Done. Map the hostname to your machine by adding this line to the hosts file
+(Windows: C:\Windows\System32\drivers\etc\hosts, Linux/macOS: /etc/hosts):
+
+    127.0.0.1 wisecow.local
+
+Then open https://wisecow.local
+EOF

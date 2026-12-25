@@ -4,11 +4,10 @@ metadata:
   name: wisecow
   namespace: wisecow
   annotations:
-    # cert-manager sees this and issues the TLS secret automatically
+    # cert-manager issues the certificate into the secret named under spec.tls and renews it
     cert-manager.io/cluster-issuer: wisecow-ca-issuer
-    # redirect plain HTTP to HTTPS
+    # answer plain HTTP with a permanent redirect to HTTPS
     nginx.ingress.kubernetes.io/ssl-redirect: "true"
-    nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
 spec:
   ingressClassName: nginx
   tls:

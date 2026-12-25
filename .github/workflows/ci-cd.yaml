@@ -1,4 +1,4 @@
-name: CI/CD - Build, Push & Deploy Wisecow
+name: CI/CD
 
 on:
   push:
@@ -9,44 +9,42 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
-  # ---------------------------------------------------------------
-  # CI: build the image on every change; push it to GHCR on main
-  # ---------------------------------------------------------------
+  # Build the image for every push and pull request; push it to GHCR only from main.
   build:
-    name: Build & push image
+    name: Build and push image
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     outputs:
-      image: ${{ steps.vars.outputs.image }}
-      tag: ${{ steps.vars.outputs.tag }}
+      image: ${{ steps.vars.outputs.repository }}:${{ steps.vars.outputs.tag }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
 
-      - name: Compute image name (GHCR requires lowercase)
+      - name: Compute image name and tag
         id: vars
+        # GHCR repository names must be lowercase; the short commit SHA makes the tag immutable.
         run: |
-          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+          echo "repository=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
           echo "tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@v4
 
-      - name: Log in to GitHub Container Registry
-        if: github.event_name != 'pull_request'
+      - name: Log in to GHCR
+        if: github.ref == 'refs/heads/main'
         uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Docker metadata (tags & labels)
+      - name: Generate tags and OCI labels
         id: meta
         uses: docker/metadata-action@v6
         with:
-          images: ${{ steps.vars.outputs.image }}
+          images: ${{ steps.vars.outputs.repository }}
           tags: |
             type=raw,value=${{ steps.vars.outputs.tag }}
             type=raw,value=latest,enable={{is_default_branch}}
@@ -55,47 +53,45 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
-          push: ${{ github.event_name != 'pull_request' }}
+          push: ${{ github.ref == 'refs/heads/main' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-  # ---------------------------------------------------------------
-  # CD: roll the new image out to the kind cluster.
-  # Runs on a self-hosted runner on the machine that hosts the cluster,
-  # only for pushes to main, and only after a successful build.
-  # ---------------------------------------------------------------
+  # Roll the new image out to the kind cluster. Runs on the self-hosted runner that lives on the
+  # cluster's machine (registered with the "kind" label), only for main, only after a good build.
   deploy:
     name: Deploy to Kubernetes
     needs: build
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    runs-on: self-hosted
+    if: github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, kind]
     environment: production
     concurrency:
-      group: deploy-production
+      group: production
       cancel-in-progress: false
+    env:
+      # Target the cluster explicitly instead of changing the runner's current kubectl context
+      KUBECTL_CONTEXT: kind-wisecow
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
 
+      # Each step runs a single command: the runner's shell (bash or PowerShell) does not matter,
+      # and a failing command always fails the step.
       - name: Check cluster access
-        run: |
-          kubectl config use-context kind-wisecow
-          kubectl cluster-info
+        run: kubectl --context ${{ env.KUBECTL_CONTEXT }} cluster-info
 
       - name: Apply namespace, service and ingress
-        run: kubectl apply -f k8s/namespace.yaml -f k8s/service.yaml -f k8s/ingress.yaml
+        run: kubectl --context ${{ env.KUBECTL_CONTEXT }} apply -f k8s/namespace.yaml -f k8s/service.yaml -f k8s/ingress.yaml
 
-      - name: Apply deployment with the new image tag
-        # `set image --local` rewrites the manifest without touching the cluster,
-        # so the Deployment is applied once, already pointing at the new tag.
-        # (Pipes work the same in bash and PowerShell, so the runner OS doesn't matter.)
-        run: kubectl set image -f k8s/deployment.yaml wisecow=${{ needs.build.outputs.image }}:${{ needs.build.outputs.tag }} --local -o yaml | kubectl apply -f -
+      - name: Apply deployment pinned to this commit's image
+        # `set image --local` rewrites the manifest without contacting the cluster, so the
+        # Deployment is applied once, already on the new tag, and rolls out exactly once.
+        run: kubectl set image --local -f k8s/deployment.yaml -o yaml wisecow=${{ needs.build.outputs.image }} | kubectl --context ${{ env.KUBECTL_CONTEXT }} apply -f -
 
       - name: Wait for rollout
-        run: kubectl -n wisecow rollout status deployment/wisecow --timeout=180s
+        run: kubectl --context ${{ env.KUBECTL_CONTEXT }} -n wisecow rollout status deployment/wisecow --timeout=180s
 
       - name: Show deployed state
         if: always()
-        run: kubectl -n wisecow get deploy,pods,svc,ingress,certificate -o wide
+        run: kubectl --context ${{ env.KUBECTL_CONTEXT }} -n wisecow get deployment,pods,service,ingress,certificate

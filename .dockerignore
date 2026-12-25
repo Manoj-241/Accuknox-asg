@@ -1,7 +1,3 @@
-.git
-.github
-k8s
-kind
-scripts
-*.md
-LICENSE
+# The image needs only the application script: exclude everything else from the build context.
+*
+!wisecow.sh

@@ -1,136 +1,121 @@
-# Cow wisdom web server — containerised & deployed on Kubernetes
+# Wisecow on Kubernetes
 
-Wisecow is a tiny bash web server (`wisecow.sh`) that answers every HTTP request with a random
-`fortune` quote spoken by an ASCII `cowsay` cow. This repository packages it as a container image,
-deploys it to Kubernetes behind HTTPS, and ships every commit automatically with GitHub Actions.
+Wisecow ([nyrahul/wisecow](https://github.com/nyrahul/wisecow)) is a small bash web server that answers
+every HTTP request with a random `fortune` quote told by a `cowsay` cow. This repository containerises it,
+deploys it to Kubernetes behind HTTPS, and builds and deploys every commit to `main` with GitHub Actions.
 
-Original app: https://github.com/nyrahul/wisecow
+```
+git push ──► GitHub Actions
+               build   (GitHub-hosted)  docker build ─► ghcr.io/manoj-241/accuknox-asg:sha-<commit>
+               deploy  (self-hosted)    kubectl apply ─► kind cluster
+                                                            │
+browser ──https──► NGINX Ingress (TLS cert from cert-manager) ─► Service :80 ─► 2 pods :4499
+```
 
-## What's in this repo
+## Repository layout
 
 | Path | Purpose |
 |---|---|
-| `wisecow.sh` | The original application (unchanged) |
-| `Dockerfile` | Debian-slim image with `fortune-mod`, `cowsay`, `netcat-openbsd`; runs as non-root on port 4499 |
-| `k8s/namespace.yaml` | `wisecow` namespace |
-| `k8s/deployment.yaml` | 2 replicas, rolling updates, probes, resource limits, hardened security context |
-| `k8s/service.yaml` | ClusterIP Service exposing the app on port 80 → 4499 |
-| `k8s/ingress.yaml` | NGINX Ingress for `wisecow.local` with TLS (certificate issued by cert-manager) |
-| `k8s/cluster-issuer.yaml` | cert-manager self-signed CA + CA ClusterIssuer |
-| `k8s/kustomization.yaml` | `kubectl apply -k k8s/` deploys the app resources |
-| `kind/kind-config.yaml` | Local kind cluster with ports 80/443 mapped to the host |
-| `scripts/setup-cluster.sh` | One-time cluster bootstrap (kind + ingress-nginx + cert-manager + app) |
-| `.github/workflows/ci-cd.yaml` | CI (build & push to GHCR) + CD (deploy to the cluster) |
+| `wisecow.sh` | The application, unchanged from upstream |
+| `Dockerfile` | Container image for the app |
+| `k8s/` | Kubernetes manifests: namespace, deployment, service, ingress, TLS issuer |
+| `kind/kind-config.yaml` | Local cluster definition |
+| `scripts/setup-cluster.sh` | One-time bootstrap of the cluster and the app |
+| `.github/workflows/ci-cd.yaml` | CI/CD pipeline |
 
-## Architecture
+## Container image
 
-```
- git push (main)
-      │
-      ▼
- ┌──────────────── GitHub Actions ────────────────┐
- │ build  (ubuntu-latest)                          │
- │   docker build → push ghcr.io/manoj-241/        │
- │                  accuknox-asg:{sha-xxxxxxx,latest}
- │        │ needs: build                           │
- │        ▼                                        │
- │ deploy (self-hosted runner, same PC as cluster) │
- │   kubectl apply … image=…:sha-xxxxxxx           │
- │   kubectl rollout status                        │
- └─────────────────────────────────────────────────┘
-      │
-      ▼
- ┌──────────── kind cluster "wisecow" ────────────┐
- │  https://wisecow.local :443                     │
- │     │                                           │
- │  NGINX Ingress  (TLS cert ← cert-manager CA)    │
- │     │                                           │
- │  Service wisecow :80  →  Pods (x2) :4499        │
- └─────────────────────────────────────────────────┘
-```
-
-## 1. Run with Docker only
+- Based on `debian:trixie-slim` with `fortune-mod`, `cowsay` and `netcat-openbsd`, the app's dependencies.
+- Runs as an unprivileged user (uid 10001) and needs no writable path except `/tmp`, so it works with a
+  read-only root filesystem.
+- `tini` runs as PID 1 and forwards `SIGTERM`. Without it, bash as PID 1 ignores the signal and every pod
+  shutdown waits the full 30-second grace period.
 
 ```bash
 docker build -t wisecow .
-docker run --rm -p 4499:4499 wisecow
-# open http://localhost:4499
+docker run --rm -p 4499:4499 wisecow      # then open http://localhost:4499
 ```
 
-## 2. Deploy to a local Kubernetes cluster (kind)
+## Kubernetes deployment
 
-Prerequisites: Docker Desktop (running), `kubectl`, [`kind`](https://kind.sigs.k8s.io/).
+| Manifest | What it does |
+|---|---|
+| `namespace.yaml` | `wisecow` namespace, enforcing the *restricted* Pod Security Standard |
+| `deployment.yaml` | 2 replicas (the script serves one connection at a time), zero-downtime rolling updates, readiness/liveness probes, resource limits, read-only root filesystem, no capabilities, seccomp `RuntimeDefault`, no service-account token |
+| `service.yaml` | ClusterIP Service, port 80 → container port 4499. This is how the app is exposed |
+| `ingress.yaml` | Routes `https://wisecow.local` to the Service. HTTP is redirected to HTTPS |
+| `cluster-issuer.yaml` | cert-manager self-signed root CA and a `ClusterIssuer` that signs certificates with it |
+
+### Run it locally
+
+Prerequisites: Docker, [kind](https://kind.sigs.k8s.io/), kubectl.
 
 ```bash
 ./scripts/setup-cluster.sh
 ```
 
-The script:
-1. creates a kind cluster named `wisecow` with host ports 80/443 mapped,
-2. installs the NGINX Ingress controller (`controller-v1.15.1`) and cert-manager (`v1.22.0`),
-3. creates a self-signed root CA and a `wisecow-ca-issuer` ClusterIssuer,
-4. deploys the app with `kubectl apply -k k8s/`.
+The script creates the kind cluster, installs the NGINX Ingress controller and cert-manager, creates the CA
+issuer, deploys the app and waits until it is ready. It can be re-run safely.
 
-Then add this line to your hosts file (`C:\Windows\System32\drivers\etc\hosts` on Windows, `/etc/hosts` elsewhere):
+Then point the hostname at your machine by adding `127.0.0.1 wisecow.local` to the hosts file
+(`C:\Windows\System32\drivers\etc\hosts` on Windows, `/etc/hosts` on Linux and macOS) and open
+**https://wisecow.local**.
 
-```
-127.0.0.1 wisecow.local
-```
+## TLS
 
-Open **https://wisecow.local**. Plain `http://` is redirected to HTTPS.
-
-### Verify TLS
+cert-manager watches the Ingress (annotation `cert-manager.io/cluster-issuer`), issues a certificate for
+`wisecow.local` into the `wisecow-tls` secret and renews it before it expires. The NGINX Ingress controller
+terminates TLS with it and redirects plain HTTP to HTTPS.
 
 ```bash
-kubectl -n wisecow get certificate          # READY=True
-curl -k https://wisecow.local                # -k because the CA is self-signed
+kubectl -n wisecow get certificate                      # READY should be True
+curl --cacert wisecow-ca.crt https://wisecow.local      # verified against the local CA
 ```
 
-To make the browser trust it, export the CA and import it into your trusted roots:
+The certificate is signed by a local CA, so browsers warn until you trust it. To trust it, export the CA and
+import it into your system's trusted root store:
 
 ```bash
 kubectl -n cert-manager get secret wisecow-ca-secret -o jsonpath='{.data.ca\.crt}' | base64 -d > wisecow-ca.crt
 ```
 
-> **Production / public domain:** replace `wisecow-ca-issuer` with a Let's Encrypt ACME ClusterIssuer
-> and change `wisecow.local` to your real hostname. Nothing else changes.
+For a public hostname, replace the CA issuer with a Let's Encrypt ACME `ClusterIssuer` and change
+`wisecow.local` in `ingress.yaml`. Nothing else changes.
 
-## 3. CI/CD (GitHub Actions)
+## CI/CD
 
-Workflow: [`.github/workflows/ci-cd.yaml`](.github/workflows/ci-cd.yaml)
+[`.github/workflows/ci-cd.yaml`](.github/workflows/ci-cd.yaml) has two jobs:
 
-| Trigger | `build` job (GitHub-hosted) | `deploy` job (self-hosted) |
+| | `build` (GitHub-hosted runner) | `deploy` (self-hosted runner) |
 |---|---|---|
-| Pull request to `main` | Builds the image (no push) to validate the Dockerfile | skipped |
-| Push to `main` | Builds and pushes `ghcr.io/manoj-241/accuknox-asg:sha-<short-sha>` and `:latest` | Applies the manifests with the new `sha-…` tag and waits for the rollout |
+| Pull request | Builds the image to validate the change; nothing is pushed | Skipped |
+| Push to `main` | Builds and pushes `sha-<short commit>` and `latest` to GHCR | Applies the manifests with the new `sha-…` image and waits for the rollout |
 
-- The registry login uses the built-in `GITHUB_TOKEN`, so **no secrets need to be configured**.
-- Each deploy uses the immutable `sha-…` tag, so every rollout can be traced to a commit and rolled back
-  with `kubectl -n wisecow rollout undo deployment/wisecow`.
+- Registry login uses the built-in `GITHUB_TOKEN`, so no secrets need to be configured.
+- Deployments use the immutable commit tag, so every running version maps to a commit, and
+  `kubectl -n wisecow rollout undo deployment/wisecow` returns to the previous one.
+- Each job gets only the permissions it needs: only `build` can write packages.
 
-### Why a self-hosted runner?
+### Why a self-hosted runner
 
-GitHub-hosted runners can't reach a cluster running on a local machine. A self-hosted runner on that
-machine pulls the `deploy` job from GitHub (outbound HTTPS only, no inbound ports) and runs `kubectl`
-against the local kubeconfig. For a cloud cluster (EKS/GKE/AKS), switch `runs-on` to `ubuntu-latest`
-and provide the kubeconfig as a repository secret instead.
+GitHub-hosted runners cannot reach a cluster on a local machine. A runner installed on that machine
+connects out to GitHub, picks up the `deploy` job and runs `kubectl` against the local cluster. No inbound
+ports are opened. For a cloud cluster, the `deploy` job would run on `ubuntu-latest` with the kubeconfig
+stored as a repository secret.
 
 ### One-time setup
 
-1. **Make the image public** (so the cluster can pull it without credentials): after the first
-   successful build, open GitHub → your profile → *Packages* → `accuknox-asg` → *Package settings* →
-   *Change visibility* → **Public**.
-2. **Register a self-hosted runner**: repo → *Settings* → *Actions* → *Runners* → *New self-hosted runner*,
-   follow the commands for your OS, then start it with `./run.cmd` (Windows) or `./run.sh`.
-   Run it as **your own user** (not as a service) so it can use your `~/.kube/config`.
-3. **Protect the runner** (the repo is public): *Settings* → *Actions* → *General* →
-   *Fork pull request workflows from outside collaborators* → **Require approval for all outside collaborators**.
-   The `deploy` job runs only on pushes to `main`, never for pull requests.
+1. Register a runner: repository → *Settings* → *Actions* → *Runners* → *New self-hosted runner*. During
+   `config`, add the label `kind` (the `deploy` job targets `[self-hosted, kind]`). Run it as the user who
+   owns the kubeconfig, not as a service, so it can reach the `kind-wisecow` context.
+2. Because the repository is public, restrict workflows from forks: *Settings* → *Actions* → *General* →
+   *Require approval for all external contributors*. The `deploy` job itself only runs for `main`.
+3. The GHCR package inherits the repository's public visibility, so the cluster pulls images without
+   credentials. If it is private, make it public under the package's settings.
 
 ## Notes
 
-- The upstream `ingress-nginx` project has been retired and archived. The final release still works and is
-  pinned here; for a long-lived cluster, moving to a Gateway API implementation (for example Envoy Gateway)
-  is the recommended path.
-- `wisecow.sh` serves one request at a time; running 2 replicas behind the Service keeps it responsive
-  and gives zero-downtime rolling updates (`maxUnavailable: 0`).
+- The upstream ingress-nginx project has been retired. Its final release (`controller-v1.15.1`) is pinned and
+  works. For a long-lived cluster, a Gateway API implementation such as Envoy Gateway is the successor.
+- apt package versions are not pinned (hadolint DL3008): Debian removes old versions from its mirrors, so
+  pins would break the build. The `trixie-slim` base tag fixes the OS release.
