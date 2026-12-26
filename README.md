@@ -72,6 +72,8 @@ kubectl -n wisecow get certificate                      # READY should be True
 curl --cacert wisecow-ca.crt https://wisecow.local      # verified against the local CA
 ```
 
+On Windows, curl also checks revocation, which a private CA cannot answer: add `--ssl-no-revoke`.
+
 The certificate is signed by a local CA, so browsers warn until you trust it. To trust it, export the CA and
 import it into your system's trusted root store:
 
