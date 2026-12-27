@@ -1,10 +1,13 @@
 name: CI/CD
 
+# Changes that touch only problem-statement-2/ (a separate assignment) do not rebuild or redeploy wisecow.
 on:
   push:
     branches: [main]
+    paths-ignore: ["problem-statement-2/**"]
   pull_request:
     branches: [main]
+    paths-ignore: ["problem-statement-2/**"]
   workflow_dispatch:
 
 permissions:
